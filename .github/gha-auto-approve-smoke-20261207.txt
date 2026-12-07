@@ -1,0 +1,1 @@
+Temporary GitHub Actions approval smoke probe. Do not merge.
