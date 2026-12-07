@@ -1,0 +1,24 @@
+name: Auto approve request
+
+on:
+  pull_request:
+    types:
+      - opened
+      - labeled
+      - unlabeled
+      - synchronize
+
+permissions: {}
+
+jobs:
+  request:
+    if: |
+      github.event.pull_request.head.repo.id == github.event.repository.id &&
+      ((contains(github.event.pull_request.labels.*.name, 'automated-pr') &&
+        (github.event.pull_request.user.login == 'dataupdate-merge[bot]' ||
+         github.event.pull_request.user.login == 'dependabot[bot]'))
+       || github.event.pull_request.user.login == github.repository_owner)
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - run: ':'

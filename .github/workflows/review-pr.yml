@@ -1,29 +1,69 @@
 name: Auto approve
 
 on:
-  pull_request_target:
-    types:
-      - opened
-      - labeled
-      - unlabeled
-      - synchronize
+  workflow_run:
+    workflows: ["Auto approve request"]
+    types: [completed]
+
+permissions: {}
 
 jobs:
   auto-approve:
+    if: |
+      github.event.workflow_run.event == 'pull_request' &&
+      github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.head_repository.id == github.event.repository.id
     runs-on: ubuntu-latest
+    timeout-minutes: 3
     permissions:
       pull-requests: write
-    if: |
-      (contains(github.event.pull_request.labels.*.name, 'automated-pr') &&
-       (github.event.pull_request.user.login == 'dataupdate-merge[bot]' ||
-        github.event.pull_request.user.login == 'dependabot[bot]'))
-       || github.event.pull_request.user.login == github.repository_owner
     steps:
-      - name: Auto approve
+      # The privileged job must not check out PR code, download artifacts or use
+      # data supplied by the PR workflow as instructions. Re-read GitHub metadata.
+      - name: Auto approve the verified current PR head
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          PR_NUMBER: ${{ github.event.pull_request.number }}
+        shell: bash
         run: |
-          gh api --method POST \
-            "repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}/reviews" \
-            -f event=APPROVE
+          set -euo pipefail
+
+          run_sha=$(jq -er '.workflow_run.head_sha' "$GITHUB_EVENT_PATH")
+          repo_id=$(jq -er '.repository.id' "$GITHUB_EVENT_PATH")
+          [[ "$run_sha" =~ ^[0-9a-f]{40}$ ]]
+          jq -e '
+            .workflow_run.path == ".github/workflows/auto-approve-request.yml" and
+            .workflow_run.event == "pull_request" and
+            .workflow_run.conclusion == "success" and
+            .workflow_run.head_repository.id == .repository.id
+          ' "$GITHUB_EVENT_PATH" >/dev/null
+
+          # Only an unambiguous same-repository association is eligible.
+          prs=$(jq -c --argjson repo "$repo_id" '
+            [.workflow_run.pull_requests[]? |
+              select(.base.repo.id == $repo and .head.repo.id == $repo) |
+              .number] | unique
+          ' "$GITHUB_EVENT_PATH")
+          if [[ $(jq 'length' <<< "$prs") != 1 ]]; then
+            echo "No unique same-repository PR association; skipping."
+            exit 0
+          fi
+          pr_number=$(jq -er '.[0]' <<< "$prs")
+          [[ "$pr_number" =~ ^[1-9][0-9]*$ ]]
+
+          pr=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$pr_number")
+          if ! jq -e --arg sha "$run_sha" --argjson repo "$repo_id" \
+              --arg owner "$GITHUB_REPOSITORY_OWNER" --argjson number "$pr_number" '
+            .number == $number and .state == "open" and
+            .base.repo.id == $repo and .head.repo.id == $repo and
+            .head.sha == $sha and
+            (.user.login == $owner or
+              ((.user.login == "dataupdate-merge[bot]" or .user.login == "dependabot[bot]") and
+               any(.labels[]?; .name == "automated-pr")))
+          ' <<< "$pr" >/dev/null; then
+            echo "PR is stale or no longer eligible; skipping."
+            exit 0
+          fi
+
+          # Bind approval to the verified commit, never to a later push.
+          gh api --method POST "repos/$GITHUB_REPOSITORY/pulls/$pr_number/reviews" \
+            -f event=APPROVE -f commit_id="$run_sha" --silent
